@@ -58,7 +58,7 @@ static void test_cumulative_release(void)
     fence_gate_configure(&g, 32, 16, 100);
     fence_gate_reset(&g, RING, 1);
     for (uintptr_t i = 1; i <= 4; i++) {
-        g_assert_true(fence_gate_hold(&g, RING, id(i), 0));
+        g_assert_cmpint(fence_gate_hold(&g, RING, id(i), 0), ==, FENCE_GATE_HELD);
     }
     g_assert_cmpint(l.n, ==, 0);
     g_assert_cmpuint(fence_gate_held_count(&g, RING), ==, 4);
@@ -71,7 +71,11 @@ static void test_cumulative_release(void)
     g_assert_cmpint(l.n, ==, 4);
 }
 
-/* The host's credit can arrive before the guest's fence: it is kept and retires the fence on arrival. */
+/*
+ * The host's credit can arrive before the guest's fence: it is kept, and a fence it covers comes back CREDITED for the caller
+ * to answer at once. The retire callback must not run for it: in QEMU the command is still on the command queue then, and
+ * the callback unlinks from the fence queue and frees (that corrupted both queues and stopped every later answer).
+ */
 static void test_credit_before_fence(void)
 {
     FenceGate g;
@@ -81,13 +85,20 @@ static void test_credit_before_fence(void)
     fence_gate_configure(&g, 32, 16, 100);
     fence_gate_reset(&g, RING, 1);
     g_assert_cmpuint(fence_gate_release_up_to(&g, RING, 1, 3), ==, 0);
-    g_assert_true(fence_gate_hold(&g, RING, id(1), 0));
-    g_assert_true(fence_gate_hold(&g, RING, id(2), 0));
-    g_assert_true(fence_gate_hold(&g, RING, id(3), 0));
-    g_assert_cmpint(l.n, ==, 3);
-    g_assert_true(fence_gate_hold(&g, RING, id(4), 0));
-    g_assert_cmpint(l.n, ==, 3); /* 4th is beyond the credit */
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(1), 0), ==, FENCE_GATE_CREDITED);
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(2), 0), ==, FENCE_GATE_CREDITED);
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(3), 0), ==, FENCE_GATE_CREDITED);
+    g_assert_cmpint(l.n, ==, 0);
+    g_assert_cmpuint(g.stats.released, ==, 3);
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(4), 0), ==, FENCE_GATE_HELD); /* beyond the credit */
+    g_assert_cmpint(l.n, ==, 0);
     g_assert_cmpuint(fence_gate_held_count(&g, RING), ==, 1);
+    /* the held one is retired through the callback, the credited ones never are */
+    g_assert_cmpuint(fence_gate_release_up_to(&g, RING, 1, 4), ==, 1);
+    g_assert_cmpint(l.n, ==, 1);
+    g_assert_true(l.retired[0] == id(4));
+    g_assert_cmpint(fence_gate_expire(&g, 1000), ==, -1);
+    g_assert_cmpint(l.n, ==, 1);
 }
 
 static void test_stale_epoch_is_ignored(void)
@@ -118,7 +129,7 @@ static void test_reset_retires_all_and_restarts_the_count(void)
     g_assert_cmpuint(fence_gate_reset(&g, RING, 2), ==, 1);
     g_assert_cmpint(l.n, ==, 2);
     /* ordinals restart: the first fence of epoch 2 is 1, and old credit does not retire it */
-    g_assert_true(fence_gate_hold(&g, RING, id(3), 0));
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(3), 0), ==, FENCE_GATE_HELD);
     g_assert_cmpint(l.n, ==, 2);
     g_assert_cmpuint(fence_gate_release_up_to(&g, RING, 2, 1), ==, 1);
 }
@@ -164,7 +175,9 @@ static void test_no_fence_outlives_the_timeout(void)
             now += x % 40;
             if (x % 3 == 0 && next < 60) {
                 arrival[next] = now;
-                fence_gate_hold(&g, RING, id(next), now);
+                if (fence_gate_hold(&g, RING, id(next), now) == FENCE_GATE_CREDITED) {
+                    l.retired[l.n++] = id(next); /* answered by the caller at once */
+                }
                 next++;
             } else if (round % 2 && x % 7 == 0) { /* half of the rounds: a silent host */
                 fence_gate_release_up_to(&g, RING, 1, (uint32_t)(x % 20));
@@ -194,12 +207,13 @@ static void test_open_all_fails_open_until_reset(void)
     fence_gate_hold(&g, RING, id(1), 0);
     fence_gate_open_all(&g);
     g_assert_cmpint(l.n, ==, 1);
-    g_assert_true(fence_gate_hold(&g, RING, id(2), 0)); /* still claimed, retired at once */
-    g_assert_cmpint(l.n, ==, 2);
+    /* still claimed, answered at once by the caller (not through the retire callback) */
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(2), 0), ==, FENCE_GATE_CREDITED);
+    g_assert_cmpint(l.n, ==, 1);
     g_assert_cmpuint(fence_gate_held_count(&g, RING), ==, 0);
     fence_gate_reset(&g, RING, 2); /* a new session restores normal holding */
-    fence_gate_hold(&g, RING, id(3), 0);
-    g_assert_cmpint(l.n, ==, 2);
+    g_assert_cmpint(fence_gate_hold(&g, RING, id(3), 0), ==, FENCE_GATE_HELD);
+    g_assert_cmpint(l.n, ==, 1);
 }
 
 static void test_drop_all_does_not_call_retire(void)

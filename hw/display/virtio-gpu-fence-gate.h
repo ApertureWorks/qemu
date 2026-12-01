@@ -15,7 +15,10 @@
 #define APERTURE_GATE_PKT_RESET_ACK     0x10
 
 void virtio_gpu_fence_gate_attach(VirtIOGPU *g);
-/* True if the command's ring is gated and the command is now owned by the gate (the caller must not pass it to virglrenderer). */
+/*
+ * True if the command's ring is gated: the command is then either owned by the gate (answered later from the fence queue) or,
+ * if the host already credited it, answered here at once. Either way the caller must not pass it to virglrenderer.
+ */
 bool virtio_gpu_fence_gate_hold(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd);
 /* Device reset: forget held commands (the caller frees the fence queue). */
 void virtio_gpu_fence_gate_device_reset(void);

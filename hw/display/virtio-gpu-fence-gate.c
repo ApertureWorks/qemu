@@ -65,11 +65,22 @@ bool virtio_gpu_fence_gate_hold(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cm
     }
     assert(bql_locked());
     s_gate.opaque = g;
-    if (!fence_gate_hold(&s_gate, cmd->cmd_hdr.ring_idx, cmd, qemu_clock_get_ms(QEMU_CLOCK_REALTIME))) {
+    switch (fence_gate_hold(&s_gate, cmd->cmd_hdr.ring_idx, cmd, qemu_clock_get_ms(QEMU_CLOCK_REALTIME))) {
+    case FENCE_GATE_NOT_CLAIMED:
         return false;
+    case FENCE_GATE_CREDITED:
+        /*
+         * The host credited this fence before it arrived. The command is still on g->cmdq (virtio_gpu_process_cmdq is
+         * running it), so answer it here like an unfenced command: the queue loop sees it finished, unlinks it from cmdq
+         * and frees it. gate_retire must not see it (it unlinks from fenceq and frees).
+         */
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+        return true;
+    case FENCE_GATE_HELD:
+        gate_rearm(fence_gate_expire(&s_gate, qemu_clock_get_ms(QEMU_CLOCK_REALTIME)));
+        return true;
     }
-    gate_rearm(fence_gate_expire(&s_gate, qemu_clock_get_ms(QEMU_CLOCK_REALTIME)));
-    return true;
+    g_assert_not_reached();
 }
 
 void virtio_gpu_fence_gate_device_reset(void)

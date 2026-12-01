@@ -66,26 +66,28 @@ static unsigned retire_upto(FenceGate *g, FenceGateRing *r, uint32_t seq, uint64
     return n;
 }
 
-bool fence_gate_hold(FenceGate *g, uint32_t ring, void *cmd, int64_t now_ms)
+FenceGateHoldResult fence_gate_hold(FenceGate *g, uint32_t ring, void *cmd, int64_t now_ms)
 {
     FenceGateRing *r = ring_of(g, ring);
     FenceGateHeld *h;
+    uint32_t ordinal;
 
     if (!r) {
-        return false;
+        return FENCE_GATE_NOT_CLAIMED;
+    }
+    ordinal = ++r->counter;
+    g->stats.held++;
+    if (r->credit >= ordinal) {
+        /* not through retire_one: the caller still owns the command and answers it itself */
+        g->stats.released++;
+        return FENCE_GATE_CREDITED;
     }
     h = g_new0(FenceGateHeld, 1);
     h->cmd = cmd;
     h->arrival_ms = now_ms;
-    h->ordinal = ++r->counter;
-    g->stats.held++;
-    if (r->credit >= h->ordinal) {
-        g->stats.released++;
-        retire_one(g, h);
-    } else {
-        g_queue_push_tail(&r->held, h);
-    }
-    return true;
+    h->ordinal = ordinal;
+    g_queue_push_tail(&r->held, h);
+    return FENCE_GATE_HELD;
 }
 
 unsigned fence_gate_release_up_to(FenceGate *g, uint32_t ring, uint16_t epoch, uint32_t seq)
